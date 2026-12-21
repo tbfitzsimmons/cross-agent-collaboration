@@ -12,6 +12,6 @@
 | Native AI task saved configuration | Unverified per account |
 | Independent scheduled reader sessions, exact links, quiet/partial/stale output | Unverified per platform |
 | Native destination, phone delivery, measured token usage | Unverified |
-| Privacy audit and public release | Needs final audit, license and visibility decision |
+| Public repository and v0.1.0-alpha tag | Verified published; this follow-up PR does not alter the existing immutable release tag |\n| Change-based capture health | Added synthetic regression cases; hosted CI outcome must be verified before merge |\n| Publisher capture health in live deployment | Not activated or observed in this source-only public repository |\n| Reader currency verification | Documented as conditional on independently verified repository-wide access; not demonstrated for either AI platform |
 
 No cross-account task change or repository visibility change is authorized by these draft PRs. Source deployment results, if cited, remain explicitly labeled as **external evidence**. See [schema migration and operational limits](schema-migration.md).

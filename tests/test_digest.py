@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-from digest import capture, reconcile, feed_for, windows, publish, configuration, encoded
+from digest import capture, reconcile, feed_for, windows, publish, configuration, encoded, capture_health, health_report
 
 REPO = 'example-org/project-board'
 CONFIG = {
@@ -137,6 +137,54 @@ class PublisherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaises(ValueError):
                 publish('other-org/project', Path(temp), CONFIG)
+
+
+
+class CaptureHealthTests(unittest.TestCase):
+    def test_initial_snapshot_has_no_artificial_lag(self):
+        seed = reconcile({}, {'issue:1': {'key': 'issue:1', 'fingerprint': 'a'}}, T0)
+        self.assertEqual(seed['capture_health'], {'samples': [], 'silent': []})
+        self.assertEqual(health_report(seed, [])['status'], 'insufficient_data')
+
+    def test_new_change_records_late_capture(self):
+        before = {'checked_at': '2026-11-18T15:00:00Z'}
+        row = {'source_time': '2026-11-18T15:01:00Z'}
+        result = capture_health(before, [(row, 'new')], '2026-11-18T15:20:00Z')
+        self.assertEqual(result['samples'][0]['late'], 1)
+        state = {'capture_health': result, 'records': {}}
+        self.assertEqual(health_report(state, [])['findings'][0]['code'], 'capture_lag')
+
+    def test_updated_record_with_old_timestamp_not_a_false_alarm(self):
+        before = {'checked_at': '2026-11-18T15:00:00Z'}
+        row = {'source_time': '2026-11-18T14:00:00Z'}
+        self.assertEqual(capture_health(before, [(row, 'updated')], T1)['samples'], [])
+        self.assertEqual(capture_health(before, [(row, 'new')], T1)['samples'][0]['late'], 1)
+
+    def test_quiet_gap_is_not_publisher_silence(self):
+        prior = {'checked_at': '2026-11-18T15:00:00Z'}
+        later = '2026-11-20T17:00:00Z'
+        self.assertEqual(capture_health(prior, [], later)['silent'], [])
+        active = {'source_time': '2026-11-20T16:59:00Z'}
+        self.assertEqual(capture_health(prior, [(active, 'new')], later)['silent'], [later])
+
+    def test_history_expires_after_seven_days(self):
+        previous = {'checked_at': '2026-11-25T15:00:00Z',
+                    'capture_health': {'samples': [{'observed_at': T0, 'count': 1, 'late': 1}],
+                                       'silent': [T0]}}
+        result = capture_health(previous, [], '2026-12-04T15:00:00Z')
+        self.assertEqual(result, {'samples': [], 'silent': []})
+
+    def test_health_respects_schema_and_retention(self):
+        seed = reconcile({}, {}, T0)
+        for schema in (2, 3):
+            cfg = {**CONFIG, 'feed_schema': schema}
+            feed = feed_for(REPO, seed, cfg)
+            self.assertEqual(feed['schema'], schema)
+            self.assertIn('health', feed)
+            self.assertLessEqual(len(encoded(feed)), cfg['max_feed_bytes'])
+        sample = {'capture_health': {'samples': [], 'silent': []}, 'records': {}}
+        health = health_report(sample, [{'limits': ['retention']}])
+        self.assertEqual(health['findings'][0]['code'], 'retention')
 
 
 if __name__ == '__main__':
