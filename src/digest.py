@@ -9,6 +9,9 @@ import subprocess
 from zoneinfo import ZoneInfo
 
 SCHEMA = 2
+CAPTURE_HISTORY = timedelta(days=7)
+CAPTURE_LATE = timedelta(minutes=15)
+PUBLISHER_SILENCE = timedelta(hours=48)
 
 
 def instant(value):
@@ -113,10 +116,65 @@ def same_fingerprint(old, row):
     return bool(common) and old_versions[common[-1]] == new_versions[common[-1]]
 
 
+def capture_health(previous, changes, checked_at):
+    """Measure source-change capture at snapshot start; never infer reader delivery."""
+    checked = instant(checked_at)
+    prior = instant(previous['checked_at'])
+    cutoff = checked - CAPTURE_HISTORY
+    old = previous.get('capture_health') or {}
+    samples = [sample for sample in old.get('samples', [])
+               if instant(sample['observed_at']) >= cutoff]
+    silent = [stamp for stamp in old.get('silent', []) if instant(stamp) >= cutoff]
+    timestamps = []
+    for row, change in changes:
+        if change == 'no_longer_visible' or not row.get('source_time'):
+            continue
+        stamp = instant(row['source_time'])
+        # Older timestamp on an edited record may describe the old version.
+        if change == 'updated' and stamp <= prior:
+            continue
+        if stamp <= checked:
+            timestamps.append(stamp)
+    if timestamps:
+        samples.append({'observed_at': checked_at, 'count': len(timestamps),
+                        'late': sum(checked - stamp > CAPTURE_LATE for stamp in timestamps)})
+        if checked - prior >= PUBLISHER_SILENCE and any(stamp > prior for stamp in timestamps):
+            silent.append(checked_at)
+    return {'samples': samples, 'silent': silent}
+
+
+def health_report(state, windows_for_feed):
+    """Health is based on observed source changes, not arbitrary snapshot age."""
+    capture = state.get('capture_health') or {}
+    samples = capture.get('samples', [])
+    measured = sum(sample['count'] for sample in samples)
+    late = sum(sample['late'] for sample in samples)
+    findings = []
+    if late:
+        findings.append({'code': 'capture_lag', 'late': late,
+                         'measured': measured,
+                         'remedy': 'Review event triggers and publisher runs'})
+    if capture.get('silent'):
+        findings.append({'code': 'publisher_silent',
+                         'remedy': 'Review missed publisher runs and coverage gaps'})
+    if any('retention' in window.get('limits', []) for window in windows_for_feed):
+        findings.append({'code': 'retention',
+                         'remedy': 'Reader must report partial coverage'})
+    routing = sorted({row.get('topic') for row in state.get('records', {}).values()
+                      if row.get('area_warnings')}, key=str)
+    if routing:
+        findings.append({'code': 'routing', 'topics': routing,
+                         'remedy': 'Use one registered area label per topic'})
+    return {'status': 'attention' if findings else ('ok' if measured else 'insufficient_data'),
+            'findings': findings, 'measured_changes': measured,
+            'measures': 'source change to snapshot start; delivery not measured'}
+
+
 def reconcile(previous, current, checked_at):
     if not previous:
         return {'checked_at': checked_at, 'coverage_started_at': checked_at,
-                'dropped_through_at': None, 'sequence': 0, 'records': current, 'updates': []}
+                'dropped_through_at': None, 'sequence': 0, 'records': current, 'updates': [],
+                'capture_health': {'samples': [], 'silent': []}}
     if instant(checked_at) < instant(previous['checked_at']):
         raise ValueError('Clock moved backwards')
     before = previous['records']
@@ -126,6 +184,7 @@ def reconcile(previous, current, checked_at):
             changes.append((row, 'new' if key not in before else 'updated'))
     for key in before.keys() - current.keys():
         changes.append((before[key], 'no_longer_visible'))
+    capture_metrics = capture_health(previous, changes, checked_at)
     sequence = previous['sequence']
     updates = list(previous['updates'])
     for row, change in sorted(changes, key=lambda item: (item[0].get('source_time') or '', item[0]['key'])):
@@ -134,7 +193,8 @@ def reconcile(previous, current, checked_at):
                         'sequence': sequence, 'change': change, 'observed_at': checked_at})
     return {'checked_at': checked_at, 'coverage_started_at': previous['coverage_started_at'],
             'dropped_through_at': previous.get('dropped_through_at'),
-            'sequence': sequence, 'records': current, 'updates': updates}
+            'sequence': sequence, 'records': current, 'updates': updates,
+            'capture_health': capture_metrics}
 
 
 def slots_around(checked, cfg):
@@ -232,6 +292,7 @@ def feed_for(repository, state, cfg, revisions=None):
             result['topics'] = topics
         if revisions:
             result['revisions'] = revisions
+        result['health'] = health_report(state, result['windows'])
         return result
 
     answer = candidate(len(updates))
